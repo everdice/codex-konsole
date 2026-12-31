@@ -1,0 +1,90 @@
+#!/usr/bin/python3 -I
+"""Локальная авторизация GitHub для Codex в Konsole."""
+
+import getpass
+import http.client
+import json
+import re
+import subprocess
+import sys
+import warnings
+from pathlib import Path
+
+
+PROFILE = Path.home() / ".config/codex-konsole/github.gitconfig"
+ATTRS = ["application", "codex-konsole", "host", "github.com"]
+
+
+def account(token):
+    conn = http.client.HTTPSConnection("api.github.com", timeout=15)
+    try:
+        conn.request("GET", "/user", headers={
+            "Authorization": "Bearer " + token,
+            "User-Agent": "codex-konsole",
+        })
+        response = conn.getresponse()
+        if response.status != 200:
+            raise SystemExit(f"GitHub не подтвердил вход (HTTP {response.status}). Проверьте токен.")
+        user = json.load(response)
+        if not re.fullmatch(r"[a-zA-Z0-9-]+", user["login"]):
+            raise SystemExit("Не удалось определить имя пользователя GitHub.")
+        return user["login"], int(user["id"])
+    finally:
+        conn.close()
+
+
+def connect():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise SystemExit("Запустите codex-github в отдельной вкладке Konsole.")
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    token = getpass.getpass("Вставьте fine-grained токен GitHub и нажмите Enter (ввод скрыт)\n").strip()
+    if not re.fullmatch(r"github_pat_[A-Za-z0-9_]+", token):
+        raise SystemExit("Нужен fine-grained токен GitHub. Данные не сохранены.")
+    login, uid = account(token)
+    PROFILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    subprocess.run(["/usr/bin/secret-tool", "store", "--label=GitHub · Codex Konsole", *ATTRS],
+                   input=token.encode(), check=True)
+    # В конфигурации Git только открытые данные автора.
+    PROFILE.write_text(f"[user]\n\tname = {login}\n\temail = {uid}+{login}@users.noreply.github.com\n")
+    print(f"GitHub подтвердил вход как @{login}. Заново запустите codex в Konsole.")
+
+
+def credential():
+    # Git передаёт адрес через stdin и получает ответ по закрытому каналу.
+    if sys.stdout.isatty() or not PROFILE.is_file():
+        return
+    fields = {}
+    for line in sys.stdin:
+        if line == "\n":
+            break
+        key, _, value = line.rstrip("\n").partition("=")
+        fields[key] = value
+    if fields.get("protocol") != "https" or fields.get("host") != "github.com":
+        return
+    token = subprocess.check_output(["/usr/bin/secret-tool", "lookup", *ATTRS]).strip()
+    if re.fullmatch(rb"github_pat_[A-Za-z0-9_]+", token):
+        sys.stdout.buffer.write(b"username=x-access-token\npassword=" + token + b"\n\n")
+
+
+def main():
+    if len(sys.argv) == 1:
+        connect()
+    elif sys.argv[1:] == ["disconnect"]:
+        subprocess.run(["/usr/bin/secret-tool", "clear", *ATTRS], check=True)
+        PROFILE.unlink(missing_ok=True)
+        print("Локальная связь отключена. Сам токен можно отозвать в настройках GitHub.")
+    elif sys.argv[1:] == ["get"]:
+        credential()
+    elif sys.argv[1:] not in (["store"], ["erase"]):
+        raise SystemExit("Для входа выполните codex-github, для отключения — codex-github disconnect.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit("Отменено.")
+    except subprocess.CalledProcessError:
+        raise SystemExit("Не удалось обратиться к хранилищу паролей KDE.")
+    except (OSError, EOFError, http.client.HTTPException, ValueError, KeyError, getpass.GetPassWarning):
+        raise SystemExit("Не удалось подключиться. Проверьте сеть и доступность Konsole.")
